@@ -64,6 +64,11 @@ capture_pane_contents_option_on() {
 	[ "$option" == "on" ]
 }
 
+restore_conda_env_option_on() {
+	local option="$(get_tmux_option "$conda_env_restore_option" "$default_conda_env_restore")"
+	[ "$option" == "on" ]
+}
+
 files_differ() {
 	! cmp -s "$1" "$2"
 }

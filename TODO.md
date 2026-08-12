@@ -1,0 +1,11 @@
+# misc
+- are we embracing the .bashrc approach to implement silent restoration?
+- ~~[done 2026-08-12] have we implemented automatic ingestion of necessary code into .bashrc on plugin installation? are we mentioning this in the README? -> scripts/install_shell_hook.sh, wired into resurrect.tmux's main(); README + docs/restoring_conda_envs.md updated~~
+- how about the history restore: does this suffer from the same newline issue as the conda restore? should we port it here?
+- support other env types? venv, uv, etc.?
+- can we custom override functions defined by OG tmux-resurrect?
+- are some panes created by a different mechanism than resurrect's `new_pane`=`tmux split-window`? if yes, can we pass -e ENV?
+- injected paths in .bashrc with tilde?
+- purpose of second ("2. save") block in `resurrec-conda-bash`?
+    - does it register save hooks? -> can be moved out of .bashrc?
+    - ...

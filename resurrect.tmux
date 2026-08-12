@@ -31,10 +31,15 @@ set_script_path_options() {
 	tmux set-option -gq "$restore_path_option" "$CURRENT_DIR/scripts/restore.sh"
 }
 
+install_conda_env_shell_hook() {
+	"$CURRENT_DIR/scripts/install_shell_hook.sh"
+}
+
 main() {
 	set_save_bindings
 	set_restore_bindings
 	set_default_strategies
 	set_script_path_options
+	install_conda_env_shell_hook
 }
 main

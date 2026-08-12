@@ -49,6 +49,7 @@ Optional:
 
 - [restoring vim and neovim sessions](docs/restoring_vim_and_neovim_sessions.md)
 - [restoring pane contents](docs/restoring_pane_contents.md)
+- [restoring conda environments](docs/restoring_conda_envs.md) (prototype)
 - [restoring a previously saved environment](docs/restoring_previously_saved_environment.md)
 
 Requirements / dependencies: `tmux 1.9` or higher, `bash`.
@@ -103,6 +104,11 @@ You should now be able to use the plugin.
 - [Restoring vim and neovim sessions](docs/restoring_vim_and_neovim_sessions.md)
   is nice if you're a vim/neovim user.
 - [Restoring pane contents](docs/restoring_pane_contents.md) feature.
+- [Restoring conda environments](docs/restoring_conda_envs.md) re-activates each
+  pane's conda env on restore (prototype; bash only). Self-installing: on
+  first load it adds a marked, removable block to `~/.bashrc` for you
+  (`set -g @resurrect-conda-env-auto-install 'off'` to opt out and wire it up
+  by hand instead).
 
 ### Other goodies
 

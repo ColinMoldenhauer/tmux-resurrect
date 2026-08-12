@@ -123,18 +123,41 @@ pane_creation_command() {
 	echo "cat '$(pane_contents_file "restore" "${1}:${2}.${3}")'; exec $(tmux_default_command)"
 }
 
+# Fills the global CONDA_ENV_ARGS array with the `-e VAR=value` argument pair
+# that hands a pane's saved conda env to the process tmux is about to spawn for
+# it. The variable lands in that process's environment at exec time, so the
+# shell's rc file can act on it *before* it draws its first prompt -- no
+# after-the-fact `conda activate` typed or signalled into a live pane.
+#
+# Left empty (no -e at all) when there is nothing to restore, so panes that were
+# never in a conda env don't get a stray empty variable they'd have to ignore.
+#
+# A global array rather than a return value: these are separate argv words that
+# must survive an env name containing spaces, which command substitution would
+# re-split.
+CONDA_ENV_ARGS=()
+set_conda_env_args() {
+	local conda_env="$1"
+	CONDA_ENV_ARGS=()
+	if [ -n "$conda_env" ] && restore_conda_env_option_on; then
+		CONDA_ENV_ARGS=(-e "${conda_env_variable}=${conda_env}")
+	fi
+}
+
 new_window() {
 	local session_name="$1"
 	local window_number="$2"
 	local dir="$3"
 	local pane_index="$4"
+	local conda_env="$5"
 	local pane_id="${session_name}:${window_number}.${pane_index}"
 	dir="${dir/#\~/$HOME}"
+	set_conda_env_args "$conda_env"
 	if is_restoring_pane_contents && pane_contents_file_exists "$pane_id"; then
 		local pane_creation_command="$(pane_creation_command "$session_name" "$window_number" "$pane_index")"
-		tmux new-window -d -t "${session_name}:${window_number}" -c "$dir" "$pane_creation_command"
+		tmux new-window -d "${CONDA_ENV_ARGS[@]}" -t "${session_name}:${window_number}" -c "$dir" "$pane_creation_command"
 	else
-		tmux new-window -d -t "${session_name}:${window_number}" -c "$dir"
+		tmux new-window -d "${CONDA_ENV_ARGS[@]}" -t "${session_name}:${window_number}" -c "$dir"
 	fi
 }
 
@@ -143,12 +166,24 @@ new_session() {
 	local window_number="$2"
 	local dir="$3"
 	local pane_index="$4"
+	local conda_env="$5"
 	local pane_id="${session_name}:${window_number}.${pane_index}"
+	set_conda_env_args "$conda_env"
 	if is_restoring_pane_contents && pane_contents_file_exists "$pane_id"; then
 		local pane_creation_command="$(pane_creation_command "$session_name" "$window_number" "$pane_index")"
-		TMUX="" tmux -S "$(tmux_socket)" new-session -d -s "$session_name" -c "$dir" "$pane_creation_command"
+		TMUX="" tmux -S "$(tmux_socket)" new-session -d -s "$session_name" "${CONDA_ENV_ARGS[@]}" -c "$dir" "$pane_creation_command"
 	else
-		TMUX="" tmux -S "$(tmux_socket)" new-session -d -s "$session_name" -c "$dir"
+		TMUX="" tmux -S "$(tmux_socket)" new-session -d -s "$session_name" "${CONDA_ENV_ARGS[@]}" -c "$dir"
+	fi
+	# `new-session -e` is not like `new-window -e` / `split-window -e`: those set
+	# the variable only for the process they spawn, but new-session also writes
+	# it into the *session* environment, where it would be inherited by every
+	# pane created in this session from here on -- the sibling panes this very
+	# restore is about to add, and anything the user opens later, all activating
+	# the first window's env. The pane just spawned already holds its own copy,
+	# so drop it from the session before creating anything else.
+	if [ "${#CONDA_ENV_ARGS[@]}" -gt 0 ]; then
+		tmux set-environment -t "$session_name" -u "$conda_env_variable"
 	fi
 	# change first window number if necessary
 	local created_window_num="$(first_window_num)"
@@ -162,12 +197,14 @@ new_pane() {
 	local window_number="$2"
 	local dir="$3"
 	local pane_index="$4"
+	local conda_env="$5"
 	local pane_id="${session_name}:${window_number}.${pane_index}"
+	set_conda_env_args "$conda_env"
 	if is_restoring_pane_contents && pane_contents_file_exists "$pane_id"; then
 		local pane_creation_command="$(pane_creation_command "$session_name" "$window_number" "$pane_index")"
-		tmux split-window -t "${session_name}:${window_number}" -c "$dir" "$pane_creation_command"
+		tmux split-window "${CONDA_ENV_ARGS[@]}" -t "${session_name}:${window_number}" -c "$dir" "$pane_creation_command"
 	else
-		tmux split-window -t "${session_name}:${window_number}" -c "$dir"
+		tmux split-window "${CONDA_ENV_ARGS[@]}" -t "${session_name}:${window_number}" -c "$dir"
 	fi
 	# minimize window so more panes can fit
 	tmux resize-pane -t "${session_name}:${window_number}" -U "999"
@@ -175,9 +212,12 @@ new_pane() {
 
 restore_pane() {
 	local pane="$1"
-	while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_full_command; do
+	while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_full_command conda_env; do
 		dir="$(remove_first_char "$dir")"
 		pane_full_command="$(remove_first_char "$pane_full_command")"
+		# Empty for save files written before this field existed, and ':' (-> "")
+		# for panes that had no conda env active.
+		conda_env="$(remove_first_char "$conda_env")"
 		if [ "$session_name" == "0" ]; then
 			restored_session_0_true
 		fi
@@ -186,19 +226,21 @@ restore_pane() {
 				# overwrite the pane
 				# happens only for the first pane if it's the only registered pane for the whole tmux server
 				local pane_id="$(tmux display-message -p -F "#{pane_id}" -t "$session_name:$window_number")"
-				new_pane "$session_name" "$window_number" "$dir" "$pane_index"
+				new_pane "$session_name" "$window_number" "$dir" "$pane_index" "$conda_env"
 				tmux kill-pane -t "$pane_id"
 			else
 				# Pane exists, no need to create it!
 				# Pane existence is registered. Later, its process also won't be restored.
+				# Its conda env is not restored either: the env is injected at
+				# spawn time, and this pane's shell is already running.
 				register_existing_pane "$session_name" "$window_number" "$pane_index"
 			fi
 		elif window_exists "$session_name" "$window_number"; then
-			new_pane "$session_name" "$window_number" "$dir" "$pane_index"
+			new_pane "$session_name" "$window_number" "$dir" "$pane_index" "$conda_env"
 		elif session_exists "$session_name"; then
-			new_window "$session_name" "$window_number" "$dir" "$pane_index"
+			new_window "$session_name" "$window_number" "$dir" "$pane_index" "$conda_env"
 		else
-			new_session "$session_name" "$window_number" "$dir" "$pane_index"
+			new_session "$session_name" "$window_number" "$dir" "$pane_index" "$conda_env"
 		fi
 		# set pane title
 		tmux select-pane -t "$session_name:$window_number.$pane_index" -T "$pane_title"

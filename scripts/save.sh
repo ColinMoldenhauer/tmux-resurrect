@@ -50,6 +50,14 @@ pane_format() {
 	format+="#{pane_pid}"
 	format+="${delimiter}"
 	format+="#{history_size}"
+	format+="${delimiter}"
+	# The pane's active conda env, as published by shell/resurrect-conda.bash.
+	# Resolved inline by tmux's own format engine (pane user options are visible
+	# as #{@name}), so this costs no extra `tmux show-options -p` per pane. The
+	# ':' prefix is the same guard resurrect uses for pane_current_path etc:
+	# it keeps the field non-empty for panes with no conda env, so field counts
+	# stay stable and `read` can't drop a trailing empty column.
+	format+=":#{${conda_env_pane_option}}"
 	echo "$format"
 }
 
@@ -189,14 +197,18 @@ fetch_and_dump_grouped_sessions(){
 dump_panes() {
 	local full_command
 	dump_panes_raw |
-		while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_pid history_size; do
+		while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_pid history_size conda_env; do
 			# not saving panes from grouped sessions
 			if is_session_grouped "$session_name"; then
 				continue
 			fi
 			full_command="$(pane_full_command $pane_pid)"
 			dir=$(echo $dir | sed 's/ /\\ /') # escape all spaces in directory path
-			echo "${line_type}${d}${session_name}${d}${window_number}${d}${window_active}${d}${window_flags}${d}${pane_index}${d}${pane_title}${d}${dir}${d}${pane_active}${d}${pane_command}${d}:${full_command}"
+			# conda_env is appended last so every existing field keeps its
+			# number -- the awk passes in restore.sh address $2..$11 positionally,
+			# and save files written before this field existed still parse (the
+			# column simply comes back empty).
+			echo "${line_type}${d}${session_name}${d}${window_number}${d}${window_active}${d}${window_flags}${d}${pane_index}${d}${pane_title}${d}${dir}${d}${pane_active}${d}${pane_command}${d}:${full_command}${d}${conda_env}"
 		done
 }
 
@@ -221,7 +233,7 @@ dump_state() {
 dump_pane_contents() {
 	local pane_contents_area="$(get_tmux_option "$pane_contents_area_option" "$default_pane_contents_area")"
 	dump_panes_raw |
-		while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_pid history_size; do
+		while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_pid history_size conda_env; do
 			capture_pane_contents "${session_name}:${window_number}.${pane_index}" "$history_size" "$pane_contents_area"
 		done
 }
