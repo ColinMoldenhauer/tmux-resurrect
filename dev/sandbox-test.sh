@@ -11,8 +11,12 @@
 #   shell rc files  the plugins edit $HOME/.bashrc, which is the sandbox's
 #   shell history   own, initially empty $HISTFILE
 #
-# So there is nothing to back up, move away or disable first, and no history
-# to clear: every run starts empty.
+# This is checked rather than assumed: before any plugin is loaded, the script
+# asks the test server's own shells which home, socket and history they really
+# use and stops if one of them is real. At the end it checks that your running
+# server, save files, rc files and history show no trace of the test.
+#
+# Every run starts with an empty history, so there is none to clear.
 #
 # Restoring needs an attached client (restore.sh uses switch-client), and there
 # is no portable way to fake a terminal. Instead, a second throwaway server
@@ -82,6 +86,7 @@ command -v tmux >/dev/null 2>&1 || die "tmux not found"
 
 # Directly under /tmp: unix socket paths are limited to about 100 characters.
 SANDBOX="$(mktemp -d /tmp/resurrect-test.XXXXXX)" || die "cannot create a temp directory"
+TAG="${SANDBOX##*.}"
 SOCKET="$SANDBOX/test.sock"
 DRIVER_SOCKET="$SANDBOX/driver.sock"
 SAVE_DIR="$SANDBOX/home/.local/share/tmux/resurrect"
@@ -104,9 +109,27 @@ sandboxed() {
 t()      { sandboxed tmux -S "$SOCKET" -f "$SANDBOX/tmux.conf" "$@"; }
 driver() { sandboxed tmux -S "$DRIVER_SOCKET" -f /dev/null "$@"; }
 
-cleanup() {
+# kill-server can leave the process behind on MSYS2. That matters: a leftover
+# server makes tmux-continuum in your real one think that another server has
+# precedence, and it then neither autosaves nor restores.
+SERVER_PIDS=()
+stop_servers() {
+	local pid leftover=0
 	t kill-server 2>/dev/null
 	driver kill-server 2>/dev/null
+	for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do
+		wait_for process_gone "$pid" && continue
+		kill "$pid" 2>/dev/null
+		wait_for process_gone "$pid" || { echo "WARNING: test server process $pid is still running, stop it by hand" >&2; leftover=1; }
+	done
+	SERVER_PIDS=()
+	return "$leftover"
+}
+
+cleanup() {
+	trap - EXIT
+	TIMEOUT=10
+	stop_servers
 	if [ "$KEEP" -eq 1 ]; then
 		echo "kept $SANDBOX"
 	else
@@ -118,9 +141,29 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# --- your real setup, only ever read -----------------------------------------
+
+# Plain `tmux`, as your own shell would run it. The timeout is for MSYS2, where
+# a stale server can make a client hang forever.
+real_tmux() { timeout 15 tmux "$@" 2>/dev/null; }
+
 rc_fingerprint() {
 	cksum "$REAL_HOME/.bashrc" "$REAL_HOME/.bash_profile" 2>/dev/null
 }
+
+real_panes() {
+	real_tmux list-panes -a -F '#{pid} #{pane_id} #{pane_pid}' | sort
+}
+
+# Every test command and directory contains the sandbox's random name.
+traces_in_real_files() {
+	local data="${XDG_DATA_HOME:-$REAL_HOME/.local/share}/tmux" custom
+	custom="$(real_tmux show-option -gqv @resurrect-dir | sed "s,\$HOME,$REAL_HOME,g; s,\$HOSTNAME,$(hostname),g; s,~,$REAL_HOME,g")"
+	grep -rlF "$TAG" "$REAL_HOME/.bashrc" "$REAL_HOME/.bash_profile" "$REAL_HOME/.bash_history" \
+		"$REAL_HOME/.tmux/resurrect" "$data" ${custom:+"$custom"} 2>/dev/null
+}
+
+# --- sandbox files -----------------------------------------------------------
 
 write_sandbox_files() {
 	mkdir -p "$SANDBOX"/{home,out,dirs/{editor,server,logs,notes}}
@@ -182,6 +225,7 @@ wait_for() {
 }
 
 client_attached() { [ -n "$(t list-clients 2>/dev/null)" ]; }
+process_gone()    { ! kill -0 "$1" 2>/dev/null; }
 server_gone()     { ! t list-sessions >/dev/null 2>&1; }
 pane_runs()       { [ "$(t display-message -p -t "$1" '#{pane_current_command}' 2>/dev/null)" = "$2" ]; }
 
@@ -205,6 +249,25 @@ type_in() {
 
 # --- steps -------------------------------------------------------------------
 
+# Stops before any plugin runs if the test server is not separate after all, for
+# example because a system-wide profile resets $HOME.
+check_isolation() {
+	local probe="$SANDBOX/out/probe" expected
+	rm -f "$probe".*
+	expected="$SANDBOX/home $SOCKET"
+	# What the plugins' scripts see ...
+	t run-shell "echo \"\$HOME \$(tmux display-message -p '#{socket_path}')\" > '$probe.server'"
+	# ... and what the shells in the panes see.
+	run_hidden 0:0.0 "echo \"\$HOME \$(tmux display-message -p '#{socket_path}')\" > '$probe.pane'
+		case \"\$(set -o | grep '^history')\" in *on*) echo \"\${HISTFILE:-}\" ;; esac > '$probe.history'"
+	[ "$(cat "$probe.server")" = "$expected" ] || die "not isolated, nothing was run. Plugin scripts would use: $(cat "$probe.server")"
+	[ "$(cat "$probe.pane")" = "$expected" ] || die "not isolated, nothing was run. Panes would use: $(cat "$probe.pane")"
+	case "$(cat "$probe.history")" in
+		""|"$SANDBOX"/*) ;;
+		*) die "not isolated, nothing was run. Panes would write history to: $(cat "$probe.history")" ;;
+	esac
+}
+
 # Runs a plugin's entrypoint and reports anything that went wrong. TPM throws
 # that output away, so a script without its executable bit fails silently there.
 load_plugin() {
@@ -225,6 +288,8 @@ append_hook() {
 
 start_server() {
 	t new-session -d -s 0 -x 160 -y 45 -c "$SANDBOX/dirs" || die "cannot start the test server"
+	SERVER_PIDS+=("$(t display-message -p '#{pid}')")
+	check_isolation
 	load_plugin "$PLUGIN_DIR/resurrect.tmux"
 	[ -z "$HISTORY_DIR" ] || load_plugin "$HISTORY_DIR/resurrect-history.tmux"
 	# Added last, so they run after any hook the plugins registered.
@@ -236,6 +301,7 @@ start_server() {
 attach_driver() {
 	driver kill-server 2>/dev/null
 	driver new-session -d -x 160 -y 46 "env -u TMUX tmux -S '$SOCKET' attach -t $1" || die "cannot start the driver"
+	SERVER_PIDS+=("$(driver display-message -p '#{pid}')")
 	wait_for client_attached || die "no client attached to the test server"
 }
 
@@ -245,9 +311,9 @@ press() {
 
 # pane | directory | conda env | marker command recorded in its history
 PANES=(
-	"work:0.0|editor|alpha|echo marker-editor"
-	"work:0.1|server|beta|echo marker-server"
-	"notes:0.0|notes||echo marker-notes"
+	"work:0.0|editor|alpha|echo marker-$TAG-editor"
+	"work:0.1|server|beta|echo marker-$TAG-server"
+	"notes:0.0|notes||echo marker-$TAG-notes"
 )
 
 populate() {
@@ -355,11 +421,12 @@ check_program() {
 
 if [ "$USER_RC" -eq 1 ]; then
 	# Without a name to use, the panes are left in whatever env .bashrc sets.
-	PANES[0]="work:0.0|editor|$CONDA_ENV|echo marker-editor"
-	PANES[1]="work:0.1|server||echo marker-server"
+	PANES[0]="work:0.0|editor|$CONDA_ENV|echo marker-$TAG-editor"
+	PANES[1]="work:0.1|server||echo marker-$TAG-server"
 fi
 
 rc_before="$(rc_fingerprint)"
+real_panes_before="$(real_panes)"
 write_sandbox_files
 
 echo "$(tmux -V) on $(uname -s), sandbox $SANDBOX"
@@ -388,11 +455,22 @@ check_equal "all panes are back" "$panes_before" "$(pane_list)"
 check_equal "window names and layout" "$layout_before" "$(layout)"
 check_panes
 check_program
-check_equal "your real .bashrc and .bash_profile are unchanged" "$rc_before" "$(rc_fingerprint)"
 
 if [ "$ATTACH" -eq 1 ]; then
 	driver kill-server 2>/dev/null
 	t attach
+fi
+
+echo "6. check that nothing reached your real setup"
+if stop_servers; then pass "test servers are gone"; else fail "test servers are gone"; fi
+check_equal "real .bashrc and .bash_profile unchanged" "$rc_before" "$(rc_fingerprint)"
+check_equal "no trace in real save files or history" "" "$(traces_in_real_files)"
+if [ -z "$real_panes_before" ]; then
+	skip "real tmux server untouched" "none was running"
+else
+	# Panes you opened meanwhile are fine; one that is gone is reported.
+	check_equal "real tmux server and all its panes still running" "" \
+		"$(comm -23 <(echo "$real_panes_before") <(real_panes))"
 fi
 
 if [ "$FAILED" -eq 0 ]; then
