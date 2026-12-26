@@ -109,18 +109,38 @@ sandboxed() {
 t()      { sandboxed tmux -S "$SOCKET" -f "$SANDBOX/tmux.conf" "$@"; }
 driver() { sandboxed tmux -S "$DRIVER_SOCKET" -f /dev/null "$@"; }
 
+# Only the servers started here carry the sandbox in their environment.
+is_test_server() {
+	[ "$("$1" show-environment -g TMUX_TMPDIR 2>/dev/null)" = "TMUX_TMPDIR=$SANDBOX" ]
+}
+
+# The only place that stops a server ($1 is t or driver). Closing the test must
+# never take down the live server, so ask who is on the other end first.
+stop_server() {
+	"$1" list-sessions >/dev/null 2>&1 || return 0
+	if is_test_server "$1"; then
+		"$1" kill-server 2>/dev/null
+		return 0
+	elif "$1" list-sessions >/dev/null 2>&1; then   # it may have exited just now
+		echo "WARNING: the server on the test socket is not the test server, leaving it alone" >&2
+		return 1
+	fi
+}
+
 # kill-server can leave the process behind on MSYS2. That matters: a leftover
 # server makes tmux-continuum in your real one think that another server has
-# precedence, and it then neither autosaves nor restores.
+# precedence, and it then neither autosaves nor restores. Only reported, not
+# killed by process id: an id may have been reused by something else.
 SERVER_PIDS=()
 stop_servers() {
 	local pid leftover=0
-	t kill-server 2>/dev/null
-	driver kill-server 2>/dev/null
+	# The driver first: it exits by itself once its client loses the test server.
+	stop_server driver || leftover=1
+	stop_server t || leftover=1
 	for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do
 		wait_for process_gone "$pid" && continue
-		kill "$pid" 2>/dev/null
-		wait_for process_gone "$pid" || { echo "WARNING: test server process $pid is still running, stop it by hand" >&2; leftover=1; }
+		echo "WARNING: test server process $pid seems to be still running" >&2
+		leftover=1
 	done
 	SERVER_PIDS=()
 	return "$leftover"
@@ -287,7 +307,9 @@ append_hook() {
 }
 
 start_server() {
+	! t list-sessions >/dev/null 2>&1 || die "a server is already running on the test socket"
 	t new-session -d -s 0 -x 160 -y 45 -c "$SANDBOX/dirs" || die "cannot start the test server"
+	is_test_server t || die "not isolated: reached a server that this script did not start"
 	SERVER_PIDS+=("$(t display-message -p '#{pid}')")
 	check_isolation
 	load_plugin "$PLUGIN_DIR/resurrect.tmux"
@@ -299,7 +321,7 @@ start_server() {
 }
 
 attach_driver() {
-	driver kill-server 2>/dev/null
+	stop_server driver || die "cannot stop the driver"
 	driver new-session -d -x 160 -y 46 "env -u TMUX tmux -S '$SOCKET' attach -t $1" || die "cannot start the driver"
 	SERVER_PIDS+=("$(driver display-message -p '#{pid}')")
 	wait_for client_attached || die "no client attached to the test server"
@@ -425,6 +447,8 @@ if [ "$USER_RC" -eq 1 ]; then
 	PANES[1]="work:0.1|server||echo marker-$TAG-server"
 fi
 
+real_tmux list-sessions >/dev/null
+[ "$?" -ne 124 ] || die "your real tmux does not respond, so it could not be checked for damage afterwards"
 rc_before="$(rc_fingerprint)"
 real_panes_before="$(real_panes)"
 write_sandbox_files
@@ -442,7 +466,7 @@ wait_for test -e "$SANDBOX/saved" || die "the save did not finish within ${TIMEO
 [ -e "$SAVE_DIR/last" ] || die "no save file in $SAVE_DIR"
 
 echo "3. kill the server"
-t kill-server
+stop_server t || die "the test server cannot be stopped safely"
 wait_for server_gone || die "the test server did not stop"
 
 echo "4. start an empty server and restore (C-b C-r)"
@@ -457,7 +481,7 @@ check_panes
 check_program
 
 if [ "$ATTACH" -eq 1 ]; then
-	driver kill-server 2>/dev/null
+	stop_server driver
 	t attach
 fi
 
